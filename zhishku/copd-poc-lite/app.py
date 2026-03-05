@@ -18,7 +18,6 @@ SF_LLM_API_KEY = os.getenv("SF_LLM_API_KEY", "")
 
 app = FastAPI(title="COPD-KB-Lite")
 
-# 简单术语扩展（提高召回稳定性）
 QUERY_EXPAND = {
     "人工智能": ["AI", "智能", "机器学习", "深度学习"],
     "图灵测试": ["Turing Test", "模仿游戏"],
@@ -43,9 +42,7 @@ def expand_query(q: str) -> str:
     for k, vs in QUERY_EXPAND.items():
         if k in q:
             extra.extend(vs)
-    if not extra:
-        return q
-    return q + " " + " ".join(extra)
+    return q + (" " + " ".join(extra) if extra else "")
 
 
 def dashscope_embed(texts: List[str]) -> List[List[float]]:
@@ -61,11 +58,10 @@ def dashscope_embed(texts: List[str]) -> List[List[float]]:
             payload = {"model": model, "input": {"texts": [t]}}
             r = requests.post(url, headers=headers, json=payload, timeout=60)
             if r.status_code < 400:
-                data = r.json()
-                out.append(data["output"]["embeddings"][0]["embedding"])
+                out.append(r.json()["output"]["embeddings"][0]["embedding"])
                 last_err = None
                 break
-            last_err = f"{r.status_code} {r.text[:200]}"
+            last_err = f"{r.status_code} {r.text[:120]}"
         if last_err is not None:
             raise RuntimeError(f"DashScope embedding failed: {last_err}")
     return out
@@ -112,8 +108,7 @@ def save_index(index: Dict[str, Any]):
 
 class AskReq(BaseModel):
     question: str
-    top_k: int = 5
-    # strict_kb=True: 不走大模型，仅知识库抽取式输出
+    top_k: int = 8
     strict_kb: bool = True
 
 
@@ -147,71 +142,146 @@ def ingest():
     return {"ok": True, "pdf_count": len(pdfs), "chunk_count": len(chunks_meta)}
 
 
-def retrieve(question: str, top_k: int = 5):
+def keyword_fallback_hits(chunks: List[Dict[str, Any]], question: str):
+    # 用于“是否提及X/有没有”类题目的兜底
+    trigger = any(k in question for k in ["是否", "有没有", "有无", "提及", "出现", "支持", "能不能"])
+    terms = [t for t in re.split(r"\W+", question) if len(t) >= 2]
+    if not trigger:
+        return False, []
+    hits = []
+    for c in chunks:
+        score = sum(1 for t in terms if t in c["text"])
+        if score >= 2:
+            hits.append({"source": c["source"], "page": c["page"], "quote": c["text"][:200], "kw_score": score})
+    hits.sort(key=lambda x: x["kw_score"], reverse=True)
+    return True, hits[:8]
+
+
+def retrieve(question: str, top_k: int = 8):
     idx = load_index()
     if not idx["chunks"]:
-        return [], []
+        return None
+
+    chunks = idx["chunks"]
+    corpus_docs = sorted({c["source"] for c in chunks})
 
     q = expand_query(question)
     q_emb = dashscope_embed([q])[0]
 
-    scored = []
     q_terms = [t for t in re.split(r"\W+", question) if len(t) >= 2]
-    for c in idx["chunks"]:
+    scored = []
+    for c in chunks:
         s = cosine(q_emb, c["embedding"])
-        # 关键词命中加权（提升定义类问题召回）
         hit = sum(1 for t in q_terms if t in c["text"])
-        s2 = s + min(0.08, hit * 0.01)
+        s2 = s + min(0.1, hit * 0.01)
         scored.append((s2, c))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     top = scored[:top_k]
 
-    evidence = []
-    for s, c in top:
-        evidence.append({
-            "score": round(s, 4),
-            "source": c["source"],
-            "page": c["page"],
-            "quote": c["text"][:260],
-        })
-    return top, evidence
+    evidence = [{
+        "score": round(s, 4),
+        "source": c["source"],
+        "page": c["page"],
+        "quote": c["text"][:260],
+    } for s, c in top]
+
+    hit_docs = sorted({e["source"] for e in evidence})
+    missed_docs = [d for d in corpus_docs if d not in hit_docs]
+
+    kw_used, kw_hits = keyword_fallback_hits(chunks, question)
+
+    return {
+        "top": top,
+        "evidence": evidence,
+        "corpus_docs": corpus_docs,
+        "hit_docs": hit_docs,
+        "missed_docs": missed_docs,
+        "keyword_fallback_used": kw_used,
+        "keyword_hits": kw_hits,
+    }
 
 
 @app.post("/ask")
 def ask(req: AskReq):
-    top, evidence = retrieve(req.question, req.top_k)
-    if not top:
+    r = retrieve(req.question, req.top_k)
+    if r is None:
         return {"ok": False, "message": "index empty, run /ingest first"}
+
+    top = r["top"]
+    evidence = r["evidence"]
 
     if top[0][0] < 0.2:
         return {
             "ok": True,
             "mode": "kb_refusal",
+            "schema_ok": True,
             "answer": "当前知识库中暂无相关依据。",
             "evidence": evidence,
+            "retrieval_meta": {
+                "topk_hits": [{"source": e["source"], "page": e["page"]} for e in evidence],
+                "corpus_docs": r["corpus_docs"],
+                "hit_docs": r["hit_docs"],
+                "missed_docs": r["missed_docs"],
+                "keyword_fallback_used": r["keyword_fallback_used"],
+                "search_hit": bool(evidence),
+            }
         }
 
-    # 100%知识库输出模式：不调用大模型，抽取式结果
+    # strict: 程序抽取式回答，避免schema漂移
     if req.strict_kb:
         lines = [
-            "【结论】",
-            "基于当前知识库检索到的证据，相关依据如下。",
-            "【依据】",
+            "【文档直接支持的结论】",
+            "基于本次检索到的证据，见下：",
         ]
         for i, e in enumerate(evidence[:5], start=1):
-            lines.append(f"{i}. [{e['source']} p.{e['page']}] {e['quote']}")
-        lines.append("【来源】见上述证据条目。")
+            lines.append(f"【依据{i}】[{e['source']} p.{e['page']}] {e['quote']}")
+        lines.append("【如有必要的最小推断】无")
+        lines.append("【风险提示】若存在未命中文档，结论可能不完整。")
+        lines.append("【自检】本题是否存在超出文档的内容：否")
         return {
             "ok": True,
             "mode": "strict_kb_extractive",
+            "schema_ok": True,
             "answer": "\n".join(lines),
             "evidence": evidence,
+            "retrieval_meta": {
+                "topk_hits": [{"source": e["source"], "page": e["page"]} for e in evidence],
+                "corpus_docs": r["corpus_docs"],
+                "hit_docs": r["hit_docs"],
+                "missed_docs": r["missed_docs"],
+                "keyword_fallback_used": r["keyword_fallback_used"],
+                "search_hit": bool(evidence),
+            }
         }
 
-    # 非strict模式：允许大模型在证据内组织表达
-    context_parts = [f"[{c['source']} p.{c['page']}] {c['text']}" for _, c in top[:5]]
-    system_prompt = "你是知识库问答助手。只能基于给定证据回答。输出：结论、依据、来源。若证据不足必须回答：当前知识库中暂无相关依据。"
-    user_prompt = f"问题：{req.question}\n\n证据：\n" + "\n\n".join(context_parts)
+    # 非strict（保留）
+    context_parts = [f"[{e['source']} p.{e['page']}] {e['quote']}" for e in evidence[:6]]
+    system_prompt = (
+        "你是知识库问答助手。必须严格按以下schema输出且只能输出这些字段："
+        "【题号】\n【文档直接支持的结论】\n【依据1】\n【依据2】(可选)\n"
+        "【如有必要的最小推断】\n【风险提示】\n【自检】。"
+        "若证据不足必须输出：现有文档不能直接支持这一结论，不能确定。"
+    )
+    user_prompt = f"问题：{req.question}\n\n证据：\n" + "\n".join(context_parts)
     ans = sf_chat(system_prompt, user_prompt)
-    return {"ok": True, "mode": "kb_plus_llm", "answer": ans, "evidence": evidence}
+
+    schema_ok = all(tag in ans for tag in ["【文档直接支持的结论】", "【风险提示】", "【自检】"]) 
+    if not schema_ok:
+        ans = "ERROR: schema_violation"
+
+    return {
+        "ok": True,
+        "mode": "kb_plus_llm",
+        "schema_ok": schema_ok,
+        "answer": ans,
+        "evidence": evidence,
+        "retrieval_meta": {
+            "topk_hits": [{"source": e["source"], "page": e["page"]} for e in evidence],
+            "corpus_docs": r["corpus_docs"],
+            "hit_docs": r["hit_docs"],
+            "missed_docs": r["missed_docs"],
+            "keyword_fallback_used": r["keyword_fallback_used"],
+            "search_hit": bool(evidence),
+        }
+    }
