@@ -183,11 +183,13 @@ def retrieve(question: str, top_k: int = 8):
         "score": round(s, 4),
         "source": c["source"],
         "page": c["page"],
-        "quote": c["text"][:260],
+        "quote": c["text"][:24],
+        "quote_long": c["text"][:220],
     } for s, c in top]
 
     hit_docs = sorted({e["source"] for e in evidence})
     missed_docs = [d for d in corpus_docs if d not in hit_docs]
+    doc_counts = {d: sum(1 for e in evidence if e["source"] == d) for d in corpus_docs}
 
     kw_used, kw_hits = keyword_fallback_hits(chunks, question)
 
@@ -197,6 +199,7 @@ def retrieve(question: str, top_k: int = 8):
         "corpus_docs": corpus_docs,
         "hit_docs": hit_docs,
         "missed_docs": missed_docs,
+        "doc_counts": doc_counts,
         "keyword_fallback_used": kw_used,
         "keyword_hits": kw_hits,
     }
@@ -228,28 +231,42 @@ def ask(req: AskReq):
             }
         }
 
-    # strict: 程序抽取式回答，避免schema漂移
+    # strict: 检索+受控生成（仍然只基于证据）
     if req.strict_kb:
-        lines = [
-            "【文档直接支持的结论】",
-            "基于本次检索到的证据，见下：",
-        ]
-        for i, e in enumerate(evidence[:5], start=1):
-            lines.append(f"【依据{i}】[{e['source']} p.{e['page']}] {e['quote']}")
-        lines.append("【如有必要的最小推断】无")
-        lines.append("【风险提示】若存在未命中文档，结论可能不完整。")
-        lines.append("【自检】本题是否存在超出文档的内容：否")
+        ev_lines = []
+        for i, e in enumerate(evidence[:8], start=1):
+            ev_lines.append(f"E{i}: [{e['source']} p.{e['page']}] {e['quote_long']}")
+
+        strict_prompt = (
+            "你是知识库评测回答器。只能基于给定证据回答，禁止外部知识。"
+            "必须输出以下固定字段且仅输出这些字段：\n"
+            "【题号】\n【文档直接支持的结论】(1-2句可判真伪)\n"
+            "【依据1】(文档名+页码+10-25字短摘录)\n"
+            "【依据2】(可省略)\n"
+            "【如有必要的最小推断】(无/一句克制推断)\n"
+            "【风险提示】\n【自检】本题是否存在超出文档的内容：是/否\n"
+            "若证据不足，必须输出：现有文档不能直接支持这一结论，不能确定。"
+        )
+        strict_user = f"问题：{req.question}\n\n证据：\n" + "\n".join(ev_lines)
+        ans = sf_chat(strict_prompt, strict_user)
+        schema_ok = all(tag in ans for tag in ["【题号】", "【文档直接支持的结论】", "【依据1】", "【风险提示】", "【自检】"])
+        if not schema_ok:
+            ans = "ERROR: schema_violation"
+
         return {
             "ok": True,
-            "mode": "strict_kb_extractive",
-            "schema_ok": True,
-            "answer": "\n".join(lines),
+            "mode": "strict_kb_controlled",
+            "schema_ok": schema_ok,
+            "answer": ans,
             "evidence": evidence,
             "retrieval_meta": {
                 "topk_hits": [{"source": e["source"], "page": e["page"]} for e in evidence],
                 "corpus_docs": r["corpus_docs"],
                 "hit_docs": r["hit_docs"],
                 "missed_docs": r["missed_docs"],
+                "doc_counts": r["doc_counts"],
+                "doc_quota_met_min1": all(v >= 1 for v in r["doc_counts"].values()),
+                "doc_quota_met_min2": all(v >= 2 for v in r["doc_counts"].values()) if len(r["doc_counts"]) > 0 else False,
                 "keyword_fallback_used": r["keyword_fallback_used"],
                 "search_hit": bool(evidence),
             }
